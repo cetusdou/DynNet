@@ -74,8 +74,10 @@ class DynNet(nn.Module):
         Forward propagation.
         """
         force = self.velocity_estimator(inputs)
-        variance = self.variance_estimator(inputs).float()
-        random_numbers = torch.randn_like(inputs) * variance * self.D
+        # Sigmoid bounds the MLP output. D sets the amplitude scale per gene.
+        noise_fraction = self.variance_estimator(inputs).float()
+        random_numbers = torch.randn_like(inputs) * noise_fraction * self.D
+        # Conditional increment variance is (noise_fraction * D).square() * h.
         state = inputs + self.h * force + random_numbers * self.sqrth
         return force, state
 

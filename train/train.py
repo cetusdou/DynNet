@@ -1,4 +1,4 @@
-"""Staged training for the source-threshold DynNet model.
+"""Staged training for DynNet with source or edge Hill thresholds.
 
 For multiple snapshots, fit a full-covariance GMM to each observed expression
 matrix and key the fitted GMMs by Euler step from the initial snapshot. For
@@ -7,8 +7,8 @@ example, steps 10 and 25 for h=0.1 represent elapsed times 1.0 and 2.5.
     targets = {10: gmm_at_first_observation, 25: gmm_at_last_observation}
     train_alternating(model, y0, yf, ref_grn, None, gmm_by_step=targets,
                       s_lrs=selected_s_rates, rounds=len(selected_s_rates))
-    train_variance_net(model, y0, None, noise_epochs, gmm_by_step=targets,
-                       bandwidth=chosen_bandwidth)
+    train_noise(model, y0, gmm_by_step=targets, bandwidth=chosen_bandwidth,
+                mlp_epochs=50, scale_epochs=30, mlp_lr=0.003, scale_lr=0.015)
 
 y0 and yf are the initial and final observed expression tensors. Load the
 pretrained model before fitting if its checkpoint is available.
@@ -32,6 +32,10 @@ def _set_trainable(model, stage):
         parameters = [model.s]
     elif stage == 'noise':
         parameters = list(model.variance_net.parameters()) + [model.D]
+    elif stage == 'noise_scale':
+        parameters = [model.D]
+    elif stage == 'noise_mlp':
+        parameters = list(model.variance_net.parameters())
     else:
         raise ValueError(f'Unknown training stage: {stage}')
     for parameter in parameters:
@@ -128,18 +132,25 @@ def train_s(model, y0, yf, gmm, mu, num_epochs, lr=0.01, num_steps=100, *,
 
 def train_variance_net(model, y0, gmm, num_epochs, lr=0.01, num_steps=100, *,
                        gmm_by_step=None, bandwidth=1.0, kde_grid=None,
-                       l2_weight=0.0):
-    """Calibrate the MLP and diagonal multiplier D after drift training.
+                       l2_weight=0.0, stage='joint'):
+    """Calibrate the diagonal noise amplitude after drift training.
+
+    stage='mlp' fits the MLP with D fixed. stage='scale' fits D with the MLP
+    fixed. stage='joint' fits both together. The drift is fixed in each case.
+    Use train_noise to run the MLP stage followed by the scale stage.
 
     With gmm_by_step, pass None for gmm. Average KL(simulated KDE || observed
     GMM) over observed steps (Eq. 4). bandwidth is the Gaussian kernel
     standard deviation in expression units. l2_weight controls an optional
     squared parameter penalty. The legacy single-GMM call retains its KL direction.
     """
+    stages = {'joint': 'noise', 'scale': 'noise_scale', 'mlp': 'noise_mlp'}
+    if stage not in stages:
+        raise ValueError("stage must be 'joint', 'scale', or 'mlp'.")
     multiple_times = gmm_by_step is not None
     targets = (_observation_targets(gmm_by_step) if multiple_times
                else [(num_steps, gmm)])
-    parameters = _set_trainable(model, 'noise')
+    parameters = _set_trainable(model, stages[stage])
     optimizer = torch.optim.Adam(parameters, lr=lr)
     losses = []
     for _ in range(num_epochs):
@@ -157,6 +168,32 @@ def train_variance_net(model, y0, gmm, num_epochs, lr=0.01, num_steps=100, *,
         optimizer.step()
         losses.append(loss.item())
     return losses
+
+
+def train_noise(model, y0, gmm=None, *, mlp_epochs, scale_epochs,
+                mlp_lr=0.01, scale_lr=0.01, num_steps=100, gmm_by_step=None,
+                bandwidth=1.0, kde_grid=None, l2_weight=0.0):
+    """Fit the noise MLP first with D fixed, then fit D with the MLP fixed.
+
+    Both stages use the same observation targets and KDE settings. Return
+    one loss series per stage.
+    """
+    if mlp_epochs < 1 or scale_epochs < 1:
+        raise ValueError('Both noise stages must have at least one epoch.')
+    loss_options = {
+        'num_steps': num_steps,
+        'gmm_by_step': gmm_by_step,
+        'bandwidth': bandwidth,
+        'kde_grid': kde_grid,
+        'l2_weight': l2_weight,
+    }
+    mlp_losses = train_variance_net(
+        model, y0, gmm, mlp_epochs, lr=mlp_lr, stage='mlp', **loss_options
+    )
+    scale_losses = train_variance_net(
+        model, y0, gmm, scale_epochs, lr=scale_lr, stage='scale', **loss_options
+    )
+    return {'mlp_losses': mlp_losses, 'scale_losses': scale_losses}
 
 
 def train_alternating(model, y0, yf, ref_grn, gmm, *, rounds=20,

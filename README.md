@@ -24,3 +24,8 @@ Run Python from the repository root to import the modules. A quick local check i
 python -m unittest discover -s tests
 python -m example.misa_checkpoint_check
 ```
+
+## Contact
+
+- Advisor and corresponding author: Chunhe Li (<chunheli@fudan.edu.cn>)
+- First author: Jingyu Dou (<doujingyu17@gmail.com>)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from models.dynnet import Bool7D, DynNet, DynNet_Hard, EMT_Sim
 from train.loss import drift_loss, soft_constraint_loss
-from train.train import train_alternating, train_omega, train_s, train_variance_net
+from train.train import train_alternating, train_noise, train_omega, train_s, train_variance_net
 from utils.initialization import source_thresholds_from_bimodality
 
 
@@ -87,6 +87,30 @@ class TrainingTests(unittest.TestCase):
                     self.assertIs(call.args[1], targets[step].weights_)
                     self.assertTrue(call.kwargs['simulated_first'])
                     self.assertEqual(call.kwargs['bw'], 0.5)
+
+    def test_train_noise_fits_mlp_then_scale_and_keeps_drift_fixed(self):
+        updates = []
+
+        def fit_stage(*args, **kwargs):
+            before = {name: p.detach().clone()
+                      for name, p in self.model.named_parameters()}
+            losses = train_variance_net(*args, **kwargs)
+            changed = {name for name, p in self.model.named_parameters()
+                       if not torch.equal(p.detach(), before[name])}
+            updates.append(changed)
+            return losses
+
+        with patch('train.train.train_variance_net', side_effect=fit_stage):
+            history = train_noise(
+                self.model, self.y0, gmm_by_step={1: self.gmm, 3: self.gmm},
+                mlp_epochs=1, scale_epochs=1,
+            )
+        mlp_updates, scale_updates = updates
+        self.assertTrue(mlp_updates)
+        self.assertTrue(all(name.startswith('variance_net.') for name in mlp_updates))
+        self.assertEqual(scale_updates, {'D'})
+        self.assertEqual(len(history['mlp_losses']), 1)
+        self.assertEqual(len(history['scale_losses']), 1)
 
     def test_source_thresholds(self):
         rng = np.random.default_rng(1)
