@@ -5,13 +5,15 @@ from torch.linalg import inv
 
 
 def drift_loss(force, yf):
-    force, _ = force(yf)
-    return torch.mean(torch.norm(force, dim=1))
+    velocity = force(yf)
+    if isinstance(velocity, tuple):
+        velocity = velocity[0]
+    return torch.mean(torch.sum(velocity.square(), dim=1))
 
 def calculate_combined_weights_per_point(data_points, pis, mus, sigmas):
-    pis = torch.tensor(pis,dtype=torch.float32)
-    mus = torch.tensor(mus,dtype=torch.float32)
-    sigmas = torch.tensor(sigmas,dtype=torch.float32)
+    pis = torch.as_tensor(pis, dtype=data_points.dtype, device=data_points.device)
+    mus = torch.as_tensor(mus, dtype=data_points.dtype, device=data_points.device)
+    sigmas = torch.as_tensor(sigmas, dtype=data_points.dtype, device=data_points.device)
     N, d = data_points.shape
     K = mus.shape[0]
 
@@ -46,22 +48,27 @@ def aggregate_data_weights(combined_weights_per_point):
     return w_t
 
 def weight_loss(data,pis,mus,sigmas,known_weight):
-    known_weight = torch.tensor(known_weight,dtype=torch.float32)
+    known_weight = torch.as_tensor(known_weight, dtype=data.dtype, device=data.device)
     estimated_possible = calculate_combined_weights_per_point(data, pis, mus, sigmas)
     estimated_weight = aggregate_data_weights(estimated_possible)
     mseloss = nn.MSELoss()
-    return mseloss(known_weight,estimated_weight)/sum(known_weight)
+    known_weight = known_weight / known_weight.sum().clamp_min(1e-12)
+    estimated_weight = estimated_weight / estimated_weight.sum().clamp_min(1e-12)
+    return mseloss(known_weight, estimated_weight)
 
 
 def soft_constraint_loss(model, net):
     n_th = len(model.n)
-    positive_mask = torch.tensor((net == 1).float().repeat(1, n_th))
-    negative_mask = torch.tensor((net == -1).float().repeat(1, n_th))
-    mask_value = model.fc_layer_activation.weight * positive_mask + model.fc_layer_repression.weight * negative_mask
-    return torch.sum(mask_value ** 2)
+    net = torch.as_tensor(net, device=model.fc_layer_activation.weight.device)
+    if net.shape != (model.num_gene, model.num_gene):
+        raise ValueError('Prior network must have shape (num_gene, num_gene).')
+    activation_mask = (net != 1).repeat(1, n_th)
+    repression_mask = (net != -1).repeat(1, n_th)
+    return ((model.fc_layer_activation.weight * activation_mask).square().sum()
+            + (model.fc_layer_repression.weight * repression_mask).square().sum())
 
 def gaussian_kernel(x, mu, sigma):
-    return 1 / (sigma * torch.sqrt(2 * torch.tensor(3.14))) * torch.exp(-0.5 * ((x - mu) / sigma) ** 2)
+    return 1 / (sigma * (2 * torch.pi) ** 0.5) * torch.exp(-0.5 * ((x - mu) / sigma) ** 2)
 
 def kernel_density_estimate(samples, x_grid, bandwidth):
     pdf = torch.zeros_like(x_grid)
@@ -71,9 +78,9 @@ def kernel_density_estimate(samples, x_grid, bandwidth):
     return pdf/pdf.sum()
 
 def gmm_marginal_pdf(x_grid, pis, mus, sigmas, dim):
-    pis = torch.tensor(pis,dtype=torch.float32)
-    mus = torch.tensor(mus,dtype=torch.float32)
-    sigmas = torch.tensor(sigmas,dtype=torch.float32)
+    pis = torch.as_tensor(pis, dtype=x_grid.dtype, device=x_grid.device)
+    mus = torch.as_tensor(mus, dtype=x_grid.dtype, device=x_grid.device)
+    sigmas = torch.as_tensor(sigmas, dtype=x_grid.dtype, device=x_grid.device)
     pdf = torch.zeros_like(x_grid)
     for k in range(len(pis)):
         mu = mus[k][dim]
@@ -86,6 +93,7 @@ def kl_divergence(p_pdf, q_pdf):
     return kl
 
 def kl_loss(data, pis, mus, sigmas, x=torch.arange(0, 20, 0.1), bw=1):
+    x = x.to(device=data.device, dtype=data.dtype)
     n = data.shape[1]
     loss = 0
     for idx in range(n):

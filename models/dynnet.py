@@ -5,19 +5,20 @@ class DynNet(nn.Module):
     """
     Model for gene regulatory dynamics using Hill functions.
     """
-    def __init__(self, h, s_init, D_init, num_gene, n=[4], gene_net=None, use_bias=False):
+    def __init__(self, h, s_init, D_init, num_gene, n=(4,), gene_net=None,
+                 use_bias=False, noise_hidden_dims=(32,)):
         super(DynNet, self).__init__()
         self.h = h
         self.num_gene = num_gene
         self.gene_net = gene_net  
-        self.sqrth = torch.sqrt(torch.tensor(self.h, dtype=torch.float))
+        self.register_buffer('sqrth', torch.sqrt(torch.tensor(self.h, dtype=torch.float)), persistent=False)
         self.s = nn.Parameter(torch.ones(self.num_gene) * s_init)
         self.D = nn.Parameter(torch.ones(self.num_gene) * D_init)
         self.n = n
-        self.k = torch.ones(self.num_gene)
+        self.register_buffer('k', torch.ones(self.num_gene), persistent=False)
 
-        self.positive_mask = (self.gene_net == 1).float() if gene_net is not None else torch.ones((self.num_gene, self.num_gene))
-        self.negative_mask = (self.gene_net == -1).float() if gene_net is not None else torch.ones((self.num_gene, self.num_gene))
+        self.register_buffer('positive_mask', (self.gene_net == 1).float() if gene_net is not None else torch.ones((self.num_gene, self.num_gene)), persistent=False)
+        self.register_buffer('negative_mask', (self.gene_net == -1).float() if gene_net is not None else torch.ones((self.num_gene, self.num_gene)), persistent=False)
 
         self.n_hills = len(self.n)
         self.fc_layer_activation = nn.Linear(self.num_gene * self.n_hills, self.num_gene, bias=use_bias)
@@ -26,12 +27,15 @@ class DynNet(nn.Module):
         self.fc_layer_activation.weight.data = torch.abs(self.fc_layer_activation.weight.data)
         self.fc_layer_repression.weight.data = torch.abs(self.fc_layer_repression.weight.data)
 
-        self.variance_net = nn.Sequential(
-            nn.Linear(self.num_gene, 32),
-            nn.ReLU(),
-            nn.Linear(32, self.num_gene),
-            nn.Sigmoid()
-        )
+        if not noise_hidden_dims or any(width < 1 for width in noise_hidden_dims):
+            raise ValueError('noise_hidden_dims must contain positive widths.')
+        noise_layers = []
+        width_in = self.num_gene
+        for width in noise_hidden_dims:
+            noise_layers.extend((nn.Linear(width_in, width), nn.ReLU()))
+            width_in = width
+        noise_layers.extend((nn.Linear(width_in, self.num_gene), nn.Sigmoid()))
+        self.variance_net = nn.Sequential(*noise_layers)
 
     def hill_features(self, x):
         """
@@ -77,7 +81,7 @@ class DynNet(nn.Module):
 
 
 class DynNet_Hard(nn.Module):
-    def __init__(self, h, D_init, gene_net,hidden_dim=64,num_hidden_layers=2):
+    def __init__(self, h, D_init, gene_net,hidden_dim=16,num_hidden_layers=2):
         super(DynNet_Hard, self).__init__()
         self.h = h
         self.num_gene = gene_net.shape[0]
@@ -87,12 +91,11 @@ class DynNet_Hard(nn.Module):
         self.D = nn.Parameter(torch.ones(self.num_gene)*D_init)
         self.k = torch.ones(self.num_gene)
         # 定义用于估计方差的子网络
-        self.variance_estimator = nn.Sequential(
-            nn.Linear(self.num_gene, hidden_dim),
-            nn.ReLU(),
-            *[nn.Sequential(nn.Linear(hidden_dim, hidden_dim), nn.ReLU()) for _ in range(num_hidden_layers)],
-            nn.Linear(hidden_dim, self.num_gene),
-        )
+        noise_layers = [nn.Linear(self.num_gene, hidden_dim), nn.ReLU()]
+        for _ in range(num_hidden_layers):
+            noise_layers.extend((nn.Linear(hidden_dim, hidden_dim), nn.ReLU()))
+        noise_layers.append(nn.Linear(hidden_dim, self.num_gene))
+        self.variance_estimator = nn.Sequential(*noise_layers)
 
         self.positive_mask = (self.gene_net == 1).float()
         self.negative_mask = (self.gene_net == -1).float()
@@ -144,7 +147,7 @@ class EMT_Sim(nn.Module):
         self.negative_mask = (self.gene_net == -1).float()
 
     def velocity_estimator(self, x):
-        x = torch.tensor(x, dtype=torch.float32)
+        x = torch.as_tensor(x, dtype=self.kernel.dtype, device=self.kernel.device)
         num_gene = self.num_gene
         a, b, s = self.kernel[:, :num_gene], self.kernel[:, num_gene:2 * num_gene], self.kernel[:, 2 * num_gene:]
         a = torch.abs(a)
@@ -162,7 +165,7 @@ class EMT_Sim(nn.Module):
 
 
     def forward(self, x):
-        force = self.force(x)
+        force = self.velocity_estimator(x)
         noiseD = self.variance_estimator(x).abs()
         random_numbers = torch.randn_like(x)*noiseD
         odestate = x + self.h * force
@@ -196,8 +199,8 @@ class Bool7D(nn.Module):
         if self.gene_net.shape[0] != num_gene:
             raise IndexError('The number of genes is not equal to the shape of network.')
             
-        a = torch.abs(self.a)
-        b = torch.abs(self.b) 
+        a = torch.abs(self.kernel[:, :num_gene])
+        b = torch.abs(self.kernel[:, num_gene:])
         s = torch.abs(self.s)
         k = torch.ones_like(x[0, :])
         n = 4
