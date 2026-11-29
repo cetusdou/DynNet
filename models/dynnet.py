@@ -80,6 +80,48 @@ class DynNet(nn.Module):
         return force, state
 
 
+class DynNet_edge(DynNet):
+    """DynNet with one Hill threshold per target-row, source-column edge.
+
+    A threshold is shared across Hill exponents on the same edge. Supply a
+    signed gene network and set hard_constraint=True to enforce its topology.
+    """
+
+    def __init__(self, h, s_init, D_init, num_gene, n=(4,), gene_net=None,
+                 use_bias=False, noise_hidden_dims=(64, 64), *, hard_constraint=False):
+        super().__init__(h, 1.0, D_init, num_gene, n=n, gene_net=gene_net,
+                         use_bias=use_bias, noise_hidden_dims=noise_hidden_dims)
+        thresholds = torch.as_tensor(s_init, dtype=self.s.dtype)
+        if thresholds.ndim != 0 and thresholds.shape != (num_gene, num_gene):
+            raise ValueError('s_init must be a scalar or a (target, source) matrix.')
+        self.s = nn.Parameter(thresholds.expand(num_gene, num_gene).clone())
+        self.hard_constraint = hard_constraint
+
+    def velocity_estimator(self, x):
+        activation = self.fc_layer_activation.weight.abs().reshape(
+            self.num_gene, self.n_hills, self.num_gene
+        )
+        repression = self.fc_layer_repression.weight.abs().reshape(
+            self.num_gene, self.n_hills, self.num_gene
+        )
+        if self.hard_constraint:
+            activation = activation * self.positive_mask[:, None, :]
+            repression = repression * self.negative_mask[:, None, :]
+
+        thresholds = self.s.abs().clamp_min(1e-6)
+        production = torch.zeros_like(x)
+        for index, exponent in enumerate(self.n):
+            source_power = x[:, None, :].pow(exponent)
+            threshold_power = thresholds.pow(exponent)
+            total_power = source_power + threshold_power
+            active = (activation[:, index, :] * source_power / total_power).sum(dim=-1)
+            repressed = (repression[:, index, :] * threshold_power / total_power).sum(dim=-1)
+            production = production + active + repressed
+        if self.fc_layer_activation.bias is not None:
+            production = production + self.fc_layer_activation.bias + self.fc_layer_repression.bias
+        return production - self.k * x
+
+
 class DynNet_Hard(nn.Module):
     def __init__(self, h, D_init, gene_net,hidden_dim=16,num_hidden_layers=2):
         super(DynNet_Hard, self).__init__()
