@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -48,6 +49,44 @@ class TrainingTests(unittest.TestCase):
                                                 1, num_steps=2)), 1)
         two_hidden = DynNet(0.1, 1, 1, 2, noise_hidden_dims=(32, 32))
         self.assertEqual(two_hidden.variance_estimator(self.y0).shape, self.y0.shape)
+
+    def test_observation_steps_and_kl_direction(self):
+        early = SimpleNamespace(weights_=np.array([0.25, 0.75]),
+                                means_=np.array([[0.5, 0.5], [1.5, 1.5]]),
+                                covariances_=np.array([np.eye(2), np.eye(2)]))
+        targets = {3: self.gmm, 1: early}
+        # Return distinct, differentiable states so the selected steps can be checked.
+        def trajectory(model, y0, num_steps):
+            self.assertEqual(num_steps, 3)
+            return [y0 + step + 0 * (model.s.sum() + model.D.sum()
+                                     + model.fc_layer_activation.weight.sum())
+                    for step in range(num_steps + 1)]
+
+        with patch('train.train.euler_solver_sde', side_effect=trajectory):
+            with patch('train.train.weight_loss', side_effect=lambda state, *args: state.mean()) as loss:
+                history = train_alternating(
+                    self.model, self.y0, self.yf, self.net, None,
+                    rounds=1, ab_epochs=1, s_epochs=1, ab_mu=0.0,
+                    s_mu=(0.0, 1.0), ab_weight_mu=1.0, constraint=False,
+                    gmm_by_step=targets,
+                )
+                self.assertAlmostEqual(history[0]['ab_losses'][0], self.y0.mean().item() + 2, places=6)
+                self.assertAlmostEqual(history[0]['s_losses'][0], self.y0.mean().item() + 2, places=6)
+                self.assertEqual(loss.call_count, 4)
+                for call, step in zip(loss.call_args_list, (1, 3, 1, 3)):
+                    torch.testing.assert_close(call.args[0], self.y0 + step)
+                    self.assertIs(call.args[1], targets[step].weights_)
+
+            with patch('train.train.kl_loss', side_effect=lambda state, *args, **kwargs: state.mean()) as loss:
+                history = train_variance_net(self.model, self.y0, None, 1,
+                                             gmm_by_step=targets, bandwidth=0.5)
+                self.assertAlmostEqual(history[0], self.y0.mean().item() + 2, places=6)
+                self.assertEqual(loss.call_count, 2)
+                for call, step in zip(loss.call_args_list, (1, 3)):
+                    torch.testing.assert_close(call.args[0], self.y0 + step)
+                    self.assertIs(call.args[1], targets[step].weights_)
+                    self.assertTrue(call.kwargs['simulated_first'])
+                    self.assertEqual(call.kwargs['bw'], 0.5)
 
     def test_source_thresholds(self):
         rng = np.random.default_rng(1)

@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 from torch.distributions import MultivariateNormal
@@ -92,12 +94,18 @@ def kl_divergence(p_pdf, q_pdf):
     kl = torch.sum(p_pdf * torch.log((p_pdf + 1e-10) / (q_pdf + 1e-10)))
     return kl
 
-def kl_loss(data, pis, mus, sigmas, x=torch.arange(0, 20, 0.1), bw=1):
-    x = x.to(device=data.device, dtype=data.dtype)
+def kl_loss(data, pis, mus, sigmas, x=None, bw=1, *, simulated_first=False):
+    """Compare GMM and KDE marginals. Set simulated_first for paper Eq. (4)."""
+    if not math.isfinite(bw) or bw <= 0:
+        raise ValueError('KDE bandwidth must be finite and positive.')
+    if x is None:
+        x = torch.arange(0, 20, 0.1, device=data.device, dtype=data.dtype)
+    else:
+        x = torch.as_tensor(x, device=data.device, dtype=data.dtype)
     n = data.shape[1]
     loss = 0
     for idx in range(n):
         y1 = gmm_marginal_pdf(x, pis, mus, sigmas, idx) 
         y2 = kernel_density_estimate(data[:, idx], x, bw) 
-        loss += kl_divergence(y1, y2)
+        loss += kl_divergence(y2, y1) if simulated_first else kl_divergence(y1, y2)
     return loss
